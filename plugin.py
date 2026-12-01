@@ -28,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.11.0"
+PLUGIN_VERSION = "3.12.0"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -285,6 +285,34 @@ class QzoneSection(PluginConfigBase):
         default=10, ge=1, le=30,
         description="读取所有好友的最新动态条数（/跨群记忆 空间 不带号码时使用）",
         json_schema_extra={"label": "好友动态条数"},
+    )
+    auto_read_enabled: bool = Field(
+        default=False,
+        description="无需命令，自动根据群聊内容去读群友的空间动态（仍受冷却与名单限制）",
+        json_schema_extra={"label": "主动读取群友空间"},
+    )
+    llm_decide: bool = Field(
+        default=False,
+        description=(
+            "由 LLM 根据聊天内容判断是否值得去读这个人空间（会多一次小模型调用，产生少量 Token）；"
+            "关闭时按冷却时间直接读取"
+        ),
+        json_schema_extra={"label": "由 LLM 决定是否读取"},
+    )
+    auto_read_cooldown: int = Field(
+        default=900, ge=60, le=86400,
+        description="同一个人两次主动读取之间的最小间隔（秒）",
+        json_schema_extra={"label": "主动读取冷却（秒）"},
+    )
+    auto_read_allowed_qqs: List[str] = Field(
+        default_factory=list,
+        description="只主动读取这些 QQ 的空间；留空表示所有群友都允许",
+        json_schema_extra={"label": "允许主动读取的 QQ", "placeholder": "123456789,987654321"},
+    )
+    auto_read_private: bool = Field(
+        default=False,
+        description="私聊时是否也主动读取对方空间",
+        json_schema_extra={"label": "私聊也读取"},
     )
     cache_ttl: int = Field(
         default=600, ge=0, le=86400,
@@ -655,6 +683,7 @@ class CAYRememberYou(MaiBotPlugin):
         self._bot_account = ""
         self._pending: Dict[str, Tuple[str, float]] = {}
         self._qzone_cache: Dict[str, Tuple[float, List[Dict[str, Any]]]] = {}
+        self._auto_read_at: Dict[str, float] = {}
 
     # ------------------------------------------------------------ 生命周期 --
     async def on_load(self) -> None:
@@ -898,8 +927,15 @@ class CAYRememberYou(MaiBotPlugin):
             is_private=self._message_is_private(message),
             current_group=self._message_group_key(message),
         )
-        if not memories:
+        block = self._format(memories) if memories else ""
+        extra = await self._auto_qzone_note(message, text)
+        if not block and not extra:
             return None
+
+        # 不改 message（记忆中注入会把记忆当用户发言，导致答非所问/错群感）
+        self._pending[stream_id] = {"block": block, "extra": extra, "ts": time.time()}
+        self.ctx.logger.debug("[跨群记忆] 已缓存：记忆 %s 条，空间片段 %s", len(memories or []), bool(extra))
+        return None
         block = self._format(memories)
         if not block:
             return None
@@ -946,7 +982,17 @@ class CAYRememberYou(MaiBotPlugin):
                 hit = self._pending.get(session_id)
             if not hit:
                 return base
-            block, ts = hit
+            if isinstance(hit, dict):
+                block = str(hit.get("block") or "")
+                extra = str(hit.get("extra") or "")
+                ts = float(hit.get("ts") or 0.0)
+            else:
+                block, ts = hit
+                extra = ""
+            if not block and not extra:
+                return base
+            if extra:
+                block = (block + "\n" + extra).strip()
             if self.config.qzone.include_in_memory:
                 try:
                     feeds = await self._qzone_feeds("", 1)
@@ -979,6 +1025,69 @@ class CAYRememberYou(MaiBotPlugin):
             return base
 
     # ------------------------------------------------------- QQ 空间（Maizone）--
+    @staticmethod
+    def _message_speaker(message: dict[str, Any]) -> str:
+        for key in ("user_id", "sender_id"):
+            value = message.get(key)
+            if value:
+                return str(value)
+        info = message.get("message_info")
+        if isinstance(info, dict):
+            user = info.get("user_info")
+            if isinstance(user, dict) and user.get("user_id"):
+                return str(user["user_id"])
+        return ""
+
+    async def _llm_wants_qzone(self, speaker: str, text: str) -> bool:
+        """让 LLM 判断这条消息是否值得去翻对方空间。"""
+
+        generate = getattr(self.ctx, "llm", None)
+        if generate is None or not hasattr(generate, "generate"):
+            return False
+        prompt = (
+            "你在判断是否值得查看一个群友的QQ空间，以便更好地接话。\n"
+            f"群友（{speaker}）刚刚说：{text[:120]}\n"
+            "如果这句话透露出他在发说说、分享生活、提到自己的动态，或者需要了解他最近状态，回答「是」；"
+            "否则回答「否」。只回答一个字。"
+        )
+        try:
+            result = await generate.generate(prompt, temperature=0.0, max_tokens=8)
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("[跨群记忆] LLM 判断空间失败: %s", exc)
+            return False
+        if isinstance(result, dict):
+            answer = str(result.get("content") or result.get("text") or "")
+        else:
+            answer = str(result or "")
+        return answer.strip().startswith("是")
+
+    async def _auto_qzone_note(self, message: dict[str, Any], text: str) -> str:
+        """按配置主动读取群友空间，返回要注入的文本（没有就返回空）。"""
+
+        cfg = self.config.qzone
+        if not cfg.enabled or not cfg.auto_read_enabled:
+            return ""
+        speaker = self._message_speaker(message)
+        if not speaker:
+            return ""
+        if self._message_is_private(message) and not cfg.auto_read_private:
+            return ""
+        allowed = [str(x).strip() for x in (cfg.auto_read_allowed_qqs or []) if str(x).strip()]
+        if allowed and speaker not in allowed:
+            return ""
+        now = time.time()
+        last = self._auto_read_at.get(speaker, 0.0)
+        if cfg.auto_read_cooldown > 0 and now - last < cfg.auto_read_cooldown:
+            return ""
+        if cfg.llm_decide and not await self._llm_wants_qzone(speaker, text):
+            return ""
+        feeds = await self._qzone_feeds(speaker, 2)
+        if not feeds:
+            return ""
+        self._auto_read_at[speaker] = now
+        self.ctx.logger.info("[跨群记忆] 主动读取了 %s 的空间（%s 条）", speaker, len(feeds))
+        return self._qzone_text(feeds[:2], speaker)
+
     async def _qzone_feeds(self, target_qq: str, num: int) -> List[Dict[str, Any]]:
         """通过 Maizone 插件读取指定 QQ 的空间动态（带 TTL 缓存）。"""
 

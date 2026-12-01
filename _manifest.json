@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.ling-cay.cayrememberyou",
-  "version": "3.11.0",
+  "version": "3.12.0",
   "name": "CAYRememberYou（跨群记忆）",
   "description": "跨群记忆：检索其他群聊里说过的话并自然提及；可读取 QQ 空间好友动态与指定人的空间（通过 Maizone）。默认纯本地关键词检索，不消耗任何 Token；空间与向量语义均为可选开关。",
   "author": {
