@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "github.ling-cay.cayrememberyou",
-  "version": "3.9.0",
+  "version": "3.10.0",
   "name": "CAYRememberYou（跨群记忆）",
-  "description": "让麦麦记得你在其他群聊里说过的话，并在合适时机自然提起。默认纯本地关键词检索，不消耗任何 Token；向量语义为可选开关，开启后才会产生 embedding 费用。",
+  "description": "跨群记忆：检索其他群聊里说过的话并自然提及；可选读取 QQ 空间动态（通过 Maizone）。默认纯本地关键词检索，不消耗任何 Token；向量语义与空间读取均为可选开关。",
   "author": {
     "name": "LING",
     "url": "https://github.com/Ling-CAY"
@@ -19,13 +19,14 @@
   },
   "sdk": {
     "min_version": "2.9.0",
-    "max_version": "2.21.99"
+    "max_version": "2.23.99"
   },
   "dependencies": [],
   "plugin_type": "data",
   "capabilities": [
     "send.text",
-    "llm.embed"
+    "llm.embed",
+    "api.call"
   ],
   "i18n": {
     "default_locale": "zh-CN",
