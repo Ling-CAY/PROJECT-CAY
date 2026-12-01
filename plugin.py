@@ -27,7 +27,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.10.0"
+PLUGIN_VERSION = "3.10.1"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -388,6 +388,26 @@ def _content_terms(query: str) -> set[str]:
                 for start in range(len(run) - size + 1):
                     terms.add(run[start : start + size])
     return terms
+
+
+def _age_text(ts: Any) -> str:
+    """把纪元秒或 "YYYY-MM-DD HH:MM:SS" 字符串转成「N 天前」。"""
+
+    if not ts:
+        return ""
+    try:
+        if isinstance(ts, (int, float)) or str(ts).isdigit():
+            return _fmt_age(float(ts))
+        text = str(ts).strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(text, fmt)
+                return _fmt_age(dt.timestamp())
+            except ValueError:
+                continue
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
 
 
 def _fmt_age(ts: float) -> str:
@@ -1016,10 +1036,7 @@ class CAYRememberYou(MaiBotPlugin):
         lines = [f"【{target} 的空间动态】"]
         for i, feed in enumerate(feeds, 1):
             ts = feed.get("created_time") or feed.get("create_time") or 0
-            try:
-                age = _fmt_age(float(ts)) if ts else ""
-            except Exception:  # noqa: BLE001
-                age = ""
+            age = _age_text(ts)
             lines.append(f"{i}. {self._feed_text(feed)}" + (f"（{age}）" if age else ""))
         lines.append("数据来源：Maizone（麦麦空间）")
         return "\n".join(lines)
