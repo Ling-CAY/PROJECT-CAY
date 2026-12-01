@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -27,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.10.1"
+PLUGIN_VERSION = "3.11.0"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -279,6 +280,11 @@ class QzoneSection(PluginConfigBase):
         default=5, ge=1, le=20,
         description="一次读取多少条动态",
         json_schema_extra={"label": "读取条数"},
+    )
+    friends_num: int = Field(
+        default=10, ge=1, le=30,
+        description="读取所有好友的最新动态条数（/跨群记忆 空间 不带号码时使用）",
+        json_schema_extra={"label": "好友动态条数"},
     )
     cache_ttl: int = Field(
         default=600, ge=0, le=86400,
@@ -1012,6 +1018,133 @@ class CAYRememberYou(MaiBotPlugin):
         return feeds
 
     @staticmethod
+    def _maizone_dir() -> Optional[Path]:
+        """定位 Maizone 插件目录（用于复用它的 QZone 实现与 cookie）。"""
+
+        root = Path(__file__).resolve().parent.parent
+        try:
+            for child in root.iterdir():
+                manifest = child / "_manifest.json"
+                if not manifest.exists():
+                    continue
+                try:
+                    data = json.loads(manifest.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if data.get("id") == "internetsb.maizone":
+                    return child
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    async def _qzone_friends(self, num: int) -> List[Dict[str, Any]]:
+        """读取所有好友的最新空间动态（复用 Maizone 的 cookie，自己解析动态 HTML）。"""
+
+        cfg = self.config.qzone
+        if not cfg.enabled:
+            return []
+        key = f"friends:{int(num)}"
+        now = time.time()
+        hit = self._qzone_cache.get(key)
+        if hit and cfg.cache_ttl > 0 and now - hit[0] < cfg.cache_ttl:
+            return list(hit[1])
+        plugin_dir = self._maizone_dir()
+        if plugin_dir is None:
+            self.ctx.logger.warning("[跨群记忆] 未找到 Maizone 插件目录")
+            return []
+        cookie_file = plugin_dir / "cookies.json"
+        if not cookie_file.exists():
+            self.ctx.logger.info("[跨群记忆] Maizone 还没有 cookies")
+            return []
+        try:
+            import json as _json
+
+            import httpx
+            import json5
+            from bs4 import BeautifulSoup
+
+            cookies = _json.loads(cookie_file.read_text(encoding="utf-8"))
+            uin = str(cookies.get("uin", "")).lstrip("o0")
+            if not uin:
+                return []
+            h = 5381
+            for ch in str(cookies.get("p_skey", "")):
+                h += (h << 5) + ord(ch)
+            gtk = h & 0x7FFFFFFF
+            params = {
+                "uin": uin, "scope": 0, "view": 1, "filter": "all", "flag": 1,
+                "applist": "all", "pagenum": 1, "aisortEndTime": 0, "aisortOffset": 0,
+                "aisortBeginTime": 0, "begintime": 0, "format": "json", "g_tk": gtk,
+                "useutf8": 1, "outputhtmlfeed": 1,
+            }
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+                "Referer": f"https://user.qzone.qq.com/{uin}",
+                "Host": "user.qzone.qq.com",
+            }
+            async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+                resp = await client.get(
+                    "https://user.qzone.qq.com/proxy/domain/ic2.qzone.qq.com/cgi-bin/feeds/feeds3_html_more",
+                    params=params, headers=headers, cookies=cookies,
+                )
+            text = resp.text.strip()
+            if text.startswith("_Callback(") and text.endswith(");"):
+                text = text[len("_Callback("):-2]
+            payload = json5.loads(text.replace("undefined", "null"))
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("[跨群记忆] 读取好友动态失败: %s", exc)
+            return []
+
+        raw_items = ((payload.get("data") or {}).get("data") or []) if isinstance(payload, dict) else []
+        feeds: List[Dict[str, Any]] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            qq = str(item.get("opuin") or item.get("uin") or "")
+            if not qq or qq == "0":
+                continue  # 广告/系统动态
+            html = str(item.get("html") or "")
+            content = ""
+            images: List[str] = []
+            if html:
+                try:
+                    soup = BeautifulSoup(html, "html.parser")
+                    for tag in soup(["script", "style"]):
+                        tag.decompose()
+                    node = soup.select_one(".f-ct, .f-info, .txt-box, .f-single-content, .feed-content") or soup
+                    content = " ".join(node.get_text(" ", strip=True).split())
+                    images = [
+                        img.get("src") for img in soup.find_all("img")
+                        if img.get("src") and "qlogo" not in img.get("src") and "sprite" not in img.get("src")
+                    ]
+                except Exception:  # noqa: BLE001
+                    content = ""
+            feeds.append({
+                "target_qq": qq,
+                "nickname": str(item.get("nickname") or ""),
+                "content": content[:300],
+                "images": images,
+                "videos": [],
+                "abstime": item.get("abstime") or "",
+                "feedstime": str(item.get("feedstime") or ""),
+            })
+            if len(feeds) >= int(num):
+                break
+        self._qzone_cache[key] = (now, feeds)
+        return feeds
+
+    def _friends_text(self, feeds: List[Dict[str, Any]]) -> str:
+        lines = ["【好友最新空间动态】"]
+        for i, feed in enumerate(feeds, 1):
+            qq = str(feed.get("target_qq") or feed.get("uin") or "?")
+            nick = str(feed.get("nickname") or "")
+            age = _age_text(feed.get("abstime") or feed.get("created_time") or 0) or str(feed.get("feedstime") or "")
+            label = f"{nick}({qq})" if nick else qq
+            lines.append(f"{i}. [{label}] {self._feed_text(feed)}" + (f"（{age}）" if age else ""))
+        lines.append("数据来源：Maizone（麦麦空间）")
+        return "\n".join(lines)
+
+    @staticmethod
     def _feed_text(feed: Dict[str, Any]) -> str:
         content = str(feed.get("content") or "").strip()
         rt = feed.get("rt_con")
@@ -1206,7 +1339,10 @@ class CAYRememberYou(MaiBotPlugin):
         if not query:
             await self.ctx.send.text(
                 "用法：\n/跨群记忆 关键词 —— 检索其他群\n/跨群记忆 统计 —— 查看检索状态\n"
-                "/跨群记忆 空间 [QQ号] —— 看 QQ 空间动态（需启用并装好 Maizone）",
+                "/跨群记忆 空间 —— 看所有好友的空间动态\n"
+                "/跨群记忆 空间 123456789 —— 看指定 QQ 的空间\n"
+                "/跨群记忆 空间搜 关键词 —— 在好友动态里搜索\n"
+                "（空间功能需启用并装好 Maizone）",
                 stream_id,
             )
             return True, "显示用法", 1
@@ -1215,21 +1351,40 @@ class CAYRememberYou(MaiBotPlugin):
             await self.ctx.send.text(await self._stats_text(), stream_id)
             return True, "输出统计", 1
 
+        # /跨群记忆 空间搜 <关键词>
+        space_search = re.match(r"^(?:空间搜|空间搜索|qzone搜|feedsearch)\s+(?P<kw>.+)$", query, re.I)
+        if space_search:
+            if not self.config.qzone.enabled:
+                await self.ctx.send.text("QQ 空间读取未启用：请先在插件设置里打开「启用 QQ 空间读取」，并安装 Maizone 插件。", stream_id)
+                return True, "空间未启用", 1
+            keyword = space_search.group("kw").strip()
+            feeds = await self._qzone_friends(int(self.config.qzone.friends_num))
+            hits = [f for f in feeds if keyword.lower() in self._feed_text(f).lower()]
+            if not hits:
+                await self.ctx.send.text(f"好友动态里没搜到「{keyword}」", stream_id)
+                return True, "空间搜索无结果", 1
+            await self.ctx.send.text(self._friends_text(hits[: int(self.config.qzone.num)]), stream_id)
+            return True, f"空间搜索命中 {len(hits)} 条", 1
+
         # /跨群记忆 空间 [QQ号]
         space = re.match(r"^(?:空间|空间动态|qzone|feeds)(?:\s+(?P<qq>\d{5,12}))?$", query, re.I)
         if space:
             if not self.config.qzone.enabled:
                 await self.ctx.send.text("QQ 空间读取未启用：请先在插件设置里打开「启用 QQ 空间读取」，并安装 Maizone 插件。", stream_id)
                 return True, "空间未启用", 1
-            target = (space.group("qq") or self.config.qzone.target_qq or "").strip()
-            if not target:
-                await self.ctx.send.text("请指定 QQ 号：/跨群记忆 空间 123456789，或在设置里填默认空间 QQ。", stream_id)
-                return True, "缺少 QQ 号", 1
-            feeds = await self._qzone_feeds(target, int(self.config.qzone.num))
+            qq = (space.group("qq") or "").strip()
+            if not qq:
+                feeds = await self._qzone_friends(int(self.config.qzone.friends_num))
+                if not feeds:
+                    await self.ctx.send.text("没读到好友空间动态（可能未登录 Maizone 或好友动态为空）。", stream_id)
+                    return True, "好友动态为空", 1
+                await self.ctx.send.text(self._friends_text(feeds[: int(self.config.qzone.friends_num)]), stream_id)
+                return True, f"读取到 {len(feeds)} 条好友动态", 1
+            feeds = await self._qzone_feeds(qq, int(self.config.qzone.num))
             if not feeds:
-                await self.ctx.send.text(f"没读到 {target} 的空间动态（可能未登录 Maizone 或空间不可见）。", stream_id)
+                await self.ctx.send.text(f"没读到 {qq} 的空间动态（可能未登录 Maizone 或空间不可见）。", stream_id)
                 return True, "空间无结果", 1
-            await self.ctx.send.text(self._qzone_text(feeds[: int(self.config.qzone.num)], target), stream_id)
+            await self.ctx.send.text(self._qzone_text(feeds[: int(self.config.qzone.num)], qq), stream_id)
             return True, f"读取到 {len(feeds)} 条空间动态", 1
 
         memories = await self._search(query, stream_id)

@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
   "id": "github.ling-cay.cayrememberyou",
-  "version": "3.10.1",
+  "version": "3.11.0",
   "name": "CAYRememberYou（跨群记忆）",
-  "description": "跨群记忆：检索其他群聊里说过的话并自然提及；可选读取 QQ 空间动态（通过 Maizone）。默认纯本地关键词检索，不消耗任何 Token；向量语义与空间读取均为可选开关。",
+  "description": "跨群记忆：检索其他群聊里说过的话并自然提及；可读取 QQ 空间好友动态与指定人的空间（通过 Maizone）。默认纯本地关键词检索，不消耗任何 Token；空间与向量语义均为可选开关。",
   "author": {
     "name": "LING",
     "url": "https://github.com/Ling-CAY"
@@ -21,7 +21,23 @@
     "min_version": "2.9.0",
     "max_version": "2.23.99"
   },
-  "dependencies": [],
+  "dependencies": [
+    {
+      "type": "python_package",
+      "name": "httpx",
+      "version_spec": ">=0.0.1"
+    },
+    {
+      "type": "python_package",
+      "name": "json5",
+      "version_spec": ">=0.0.1"
+    },
+    {
+      "type": "python_package",
+      "name": "bs4",
+      "version_spec": ">=0.0.1"
+    }
+  ],
   "plugin_type": "data",
   "capabilities": [
     "send.text",
