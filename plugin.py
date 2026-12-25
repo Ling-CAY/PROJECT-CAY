@@ -1108,7 +1108,14 @@ def _append_note(kwargs: dict[str, Any], note: str) -> str:
                     item["parts"] = parts
                 parts.append({"type": "text", "text": note})
                 return "items"
-        new_type = "system"
+        new_type = "SystemMessageItem"
+        try:
+            from importlib.metadata import version as _pkg_version
+            _hv = _pkg_version("MaiBot").split(".")
+            if (int(_hv[0]), int(_hv[1])) < (1, 5):
+                new_type = "system"
+        except Exception:  # noqa: BLE001
+            new_type = "system"
         for item in items:
             t = item.get("item_type") if isinstance(item, dict) else ""
             if isinstance(t, str) and t.endswith("MessageItem"):
