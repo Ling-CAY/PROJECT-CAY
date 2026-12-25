@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -27,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.9.0"
+PLUGIN_VERSION = "4.0.0"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -142,6 +143,16 @@ class MemorySection(PluginConfigBase):
         default=True,
         description="忽略命令消息 / Ignore command messages",
         json_schema_extra={"label": "跳过命令消息 / Skip commands"},
+    )
+    smart_trigger: bool = Field(
+        default=True,
+        description="智能触发：只对提问 / 话题类消息检索（省 CPU、少噪声）；关闭 = 每条消息都检索",
+        json_schema_extra={"label": "智能触发 / Smart trigger"},
+    )
+    extra_synonyms: List[str] = Field(
+        default_factory=list,
+        description="自定义同义词组，每项一组用 = 连接，例如「特技机=3D机」",
+        json_schema_extra={"label": "自定义同义词 / Extra synonyms", "placeholder": "特技机=3D机"},
     )
 
 
@@ -329,6 +340,35 @@ _SYNONYM_MAP: dict[str, set[str]] = {}
 for _group in _SYNONYM_GROUPS:
     for _word in _group:
         _SYNONYM_MAP.setdefault(_word.lower(), set()).update(_group)
+
+
+def _extra_synonym_map(groups: Any) -> dict[str, set[str]]:
+    """把配置里的「a=b=c」解析成同义词映射。"""
+
+    mapping: dict[str, set[str]] = {}
+    for raw in (groups or []):
+        words = [w.strip() for w in re.split(r"[=＝|｜,，]+", str(raw or "")) if w.strip()]
+        if len(words) < 2:
+            continue
+        for w in words:
+            mapping.setdefault(w.lower(), set()).update(words)
+    return mapping
+
+
+def _bigrams(text: str) -> set[str]:
+    t = re.sub(r"\s+", "", str(text or "").lower())
+    if len(t) < 2:
+        return {t} if t else set()
+    return {t[i:i + 2] for i in range(len(t) - 1)}
+
+
+def _text_similarity(a: str, b: str) -> float:
+    """字符 bigram Jaccard 相似度（用于去重近似重复片段）。"""
+
+    x, y = _bigrams(a), _bigrams(b)
+    if not x or not y:
+        return 0.0
+    return len(x & y) / len(x | y)
 
 
 def _content_terms(query: str) -> set[str]:
@@ -521,7 +561,10 @@ def _group_allowed(group_id: str, group_name: str, cfg: Any) -> bool:
 
 
 def _rank(
-    query: str, candidates: List[Tuple[Dict[str, Any], str]], min_score: float
+    query: str,
+    candidates: List[Tuple[Dict[str, Any], str]],
+    min_score: float,
+    extra_map: Dict[str, set[str]] | None = None,
 ) -> List[Tuple[float, Dict[str, Any]]]:
     import math
 
@@ -533,6 +576,10 @@ def _rank(
     expanded: dict[str, float] = {t: 1.0 for t in terms}
     for term in terms:
         for synonym in _SYNONYM_MAP.get(term.lower(), ()):
+            key = synonym.lower()
+            if key not in expanded:
+                expanded[key] = 0.6
+        for synonym in (extra_map or {}).get(term.lower(), ()):
             key = synonym.lower()
             if key not in expanded:
                 expanded[key] = 0.6
@@ -696,6 +743,7 @@ class CAYRememberYou(MaiBotPlugin):
         query = _clean(query)
         if len(query) < 2:
             return []
+        muted = self._muted_keywords()
 
         scan_limit = min(int(limit or cfg.memory.scan_limit), 5000)
         now = time.time()
@@ -719,6 +767,8 @@ class CAYRememberYou(MaiBotPlugin):
         for row in rows:
             text = _clean(row["text"])
             if len(text) < int(cfg.memory.min_message_chars):
+                continue
+            if muted and any(mk.lower() in text.lower() for mk in muted):
                 continue
             if _MEDIA_RE.match(text) or "file_ref:" in text:
                 continue
@@ -747,7 +797,7 @@ class CAYRememberYou(MaiBotPlugin):
             return []
 
         try:
-            ranked = _rank(query, candidates, 0.0)
+            ranked = _rank(query, candidates, 0.0, _extra_synonym_map(cfg.memory.extra_synonyms))
         except Exception as exc:  # noqa: BLE001
             self.ctx.logger.warning("跨群记忆排序失败: %s", exc)
             return []
@@ -774,11 +824,16 @@ class CAYRememberYou(MaiBotPlugin):
 
         out: List[Dict[str, Any]] = []
         seen: set[str] = set()
+        kept_similar: List[str] = []
         for score, row in ranked:
             text = _clean(row["text"])
             if text[:40] in seen:
                 continue
             seen.add(text[:40])
+            # 相似片段去重：同一话题只说一次
+            if any(_text_similarity(text, prev) >= 0.72 for prev in kept_similar):
+                continue
+            kept_similar.append(text)
             out.append(
                 {
                     "score": round(float(score), 3),
@@ -807,6 +862,99 @@ class CAYRememberYou(MaiBotPlugin):
             lines.append(f"- [{m['group']}] {m['nickname']}（{m['age']}）：{m['text']}")
         return "\n".join(lines)
 
+    # ---------------------------------------------------------- 记忆管理 --
+    def _muted_file(self) -> Optional[Path]:
+        try:
+            return Path(self.ctx.paths.data_dir) / "muted_keywords.json"
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _muted_keywords(self) -> List[str]:
+        path = self._muted_file()
+        if path is None:
+            return []
+        try:
+            if path.is_file():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    return [str(x).strip() for x in data if str(x).strip()]
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("[跨群记忆] 读取屏蔽词失败: %s", exc)
+        return []
+
+    def _save_muted(self, words: List[str]) -> None:
+        path = self._muted_file()
+        if path is None:
+            return
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(words, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("[跨群记忆] 保存屏蔽词失败: %s", exc)
+
+    _TRIGGER_HINTS = (
+        "？", "?", "吗", "呢", "什么", "怎么", "为什么", "哪", "谁", "多少", "几个", "几天",
+        "如何", "是不是", "有没有", "能不能", "可不可以", "觉得", "知道", "记得", "还记得",
+        "上次", "之前", "你说过", "提到", "认识", "是谁",
+    )
+
+    def _worth_triggering(self, message: dict[str, Any], text: str) -> bool:
+        """智能触发：提问 / 话题类消息才去检索（省 CPU、少噪声）。"""
+
+        t = str(text or "").strip()
+        if any(h in t for h in self._TRIGGER_HINTS):
+            return True
+        if len(t) >= 16:
+            return True
+        for key in ("is_at_bot", "at_bot", "is_mentioned", "is_at"):
+            if message.get(key):
+                return True
+        return False
+
+    async def _person_memories(self, who: str, current_chat_id: str = "", limit: int = 8) -> List[Dict[str, Any]]:
+        """按人名 / QQ 汇总某人在其他群的发言。"""
+
+        cfg = self.config
+        who = _clean(who)
+        if not who:
+            return []
+        now = time.time()
+        since = now - float(cfg.memory.lookback_days) * 86400
+        try:
+            rows = [_normalize_row(r) for r in _read_rows(int(cfg.memory.scan_limit), since)]
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("跨群记忆读取数据库失败: %s", exc)
+            return []
+        wl = who.lower()
+        found: List[Dict[str, Any]] = []
+        for row in rows:
+            if row["chat_id"] == current_chat_id:
+                continue
+            if row.get("is_private") and not cfg.privacy.private_as_source:
+                continue
+            if (not row.get("is_private")) and not _group_allowed(row.get("group_id", ""), row["group"], cfg):
+                continue
+            if cfg.memory.skip_commands and row["is_command"]:
+                continue
+            if cfg.memory.skip_bot_messages and self._bot_account and row["user_id"] == self._bot_account:
+                continue
+            uname = (row["user"] or "").lower()
+            if not (wl in uname or wl == (row["user_id"] or "").lower()):
+                continue
+            text = _clean(row["text"])
+            if len(text) < int(cfg.memory.min_message_chars):
+                continue
+            found.append({
+                "score": 0.0,
+                "group": row["group"] or "某群",
+                "nickname": "某人" if cfg.privacy.mask_nicknames else (row["user"] or "某人"),
+                "text": text[: int(cfg.memory.max_chars_per_message)],
+                "time": float(row["time"] or 0.0),
+                "age": _fmt_age(float(row["time"] or 0.0)),
+            })
+        found.sort(key=lambda m: m["time"], reverse=True)
+        return found[:limit]
+
     # ------------------------------------------------------------ 自动注入 --
     @HookHandler(
         "chat.receive.before_process",
@@ -825,6 +973,8 @@ class CAYRememberYou(MaiBotPlugin):
 
         text = self._message_text(message)
         if len(text) < 2 or text.lstrip().startswith("/"):
+            return None
+        if cfg.memory.smart_trigger and not self._worth_triggering(message, text):
             return None
 
         stream_id = self._message_stream_id(message)
@@ -1037,14 +1187,56 @@ class CAYRememberYou(MaiBotPlugin):
 
         if not query:
             await self.ctx.send.text(
-                "用法：\n/跨群记忆 关键词 —— 检索其他群\n/跨群记忆 统计 —— 查看检索状态",
+                "用法：\n"
+                "/跨群记忆 关键词 —— 检索其他群\n"
+                "/跨群记忆 关于 昵称或QQ —— 看某人在其他群说过什么\n"
+                "/跨群记忆 忘掉 关键词 —— 以后不再检索这个词\n"
+                "/跨群记忆 想起来 关键词 —— 取消屏蔽\n"
+                "/跨群记忆 统计 —— 查看检索状态",
                 stream_id,
             )
             return True, "显示用法", 1
 
-        if query in {"统计", "stats"}:
+        if query in {"统计", "stats", "状态", "status"}:
             await self.ctx.send.text(await self._stats_text(), stream_id)
             return True, "输出统计", 1
+
+        person_match = re.match(r"^(?:关于|查人|人)\s+(?P<who>.+)$", query)
+        if person_match:
+            who = person_match.group("who").strip()
+            goods = await self._person_memories(who, stream_id)
+            if not goods:
+                await self.ctx.send.text(f"其他群里没找到「{who}」说过的话", stream_id)
+                return True, "无结果", 1
+            lines = [f"「{who}」在其他群的发言（最近 {len(goods)} 条）："]
+            for m in goods:
+                lines.append(f"· [{m['group']}] {m['nickname']}（{m['age']}）：{m['text']}")
+            await self.ctx.send.text("\n".join(lines), stream_id)
+            return True, f"找到 {len(goods)} 条", 1
+
+        muted_match = re.match(r"^(?:忘掉|忘记|屏蔽|mute)\s+(?P<kw>.+)$", query)
+        if muted_match:
+            kw = muted_match.group("kw").strip()
+            words = self._muted_keywords()
+            if kw not in words:
+                words.append(kw)
+                self._save_muted(words)
+                self._search_cache.clear()
+            await self.ctx.send.text(f"已屏蔽「{kw}」，之后不会检索包含它的记忆。（共 {len(words)} 个屏蔽词）", stream_id)
+            return True, "已屏蔽", 1
+
+        unmute_match = re.match(r"^(?:想起来|恢复|取消屏蔽|unmute)\s+(?P<kw>.+)$", query)
+        if unmute_match:
+            kw = unmute_match.group("kw").strip()
+            words = self._muted_keywords()
+            if kw in words:
+                words = [w for w in words if w != kw]
+                self._save_muted(words)
+                self._search_cache.clear()
+                await self.ctx.send.text(f"已恢复「{kw}」，之后可以检索到相关记忆", stream_id)
+            else:
+                await self.ctx.send.text(f"「{kw}」不在屏蔽列表里", stream_id)
+            return True, "已恢复", 1
 
         memories = await self._search(query, stream_id)
         if not memories:
@@ -1085,6 +1277,11 @@ class CAYRememberYou(MaiBotPlugin):
         )
         groups_cfg = cfg.groups
         lines.append(f"群组模式：{groups_cfg.mode} | 名单 {len(groups_cfg.group_ids or [])} 个")
+        lines.append(
+            f"智能触发：{'开' if cfg.memory.smart_trigger else '关'}"
+            f" | 自定义同义词：{len(cfg.memory.extra_synonyms or [])} 组"
+            f" | 屏蔽词：{len(self._muted_keywords())} 个"
+        )
         return "\n".join(lines)
 
 
