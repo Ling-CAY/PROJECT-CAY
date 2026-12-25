@@ -18,49 +18,6 @@ MaiBot WebUI → 插件 → 插件市场 → 搜索「跨群记忆」→ 安装 
 > `config.toml` 由 Runner 根据 `PluginConfigBase` 自动生成，**不要手动放在插件目录里**。
 
 
-## QQ 空间动态（v3.10.0+，可选）
-
-通过 **Maizone（麦麦空间）** 插件读取 QQ 空间说说。
-
-```toml
-[qzone]
-enabled = false          # 打开后才调用 Maizone
-target_qq = ""           # 默认读取的 QQ；留空则命令里指定
-num = 5                  # 一次读几条
-cache_ttl = 600          # 缓存秒数
-include_in_memory = false # 是否把最新一条并入跨群记忆提示
-```
-
-### 主动读取（v3.12.0+）
-
-```toml
-[qzone]
-auto_read_enabled = false      # 是否主动读取群友空间（不用命令）
-llm_decide = false             # 由 LLM 根据聊天内容决定是否读（会多一次小模型调用）
-auto_read_cooldown = 900       # 同一人两次读取的最小间隔（秒）
-auto_read_allowed_qqs = []     # 只读这些 QQ；留空=所有群友
-auto_read_private = false      # 私聊是否也读
-```
-
-开启 `auto_read_enabled` 后：群友发言 →（可选）LLM 判断值不值得读 → 读他的空间前 2 条 → 拼进记忆提示。
-
-用法：
-
-```
-/跨群记忆 空间              # 所有好友的最新动态
-/跨群记忆 空间 123456789    # 指定 QQ 的空间动态
-/跨群记忆 空间搜 关键词      # 在好友动态里搜索
-```
-
-```
-/跨群记忆 空间 123456789      # 读指定 QQ 的空间动态
-/跨群记忆 空间               # 用配置里的默认 QQ
-```
-
-模型也能通过工具 `get_qzone_feeds` 主动读取。
-
-> 要求：已安装并登录 `internetsb.maizone`，且它拿到了空间 cookie。
-
 ## 命令权限（v3.9.0+）
 
 `/跨群记忆` 默认所有人都能用。要限制成**只有主人/管理员**可用，配置白名单：
