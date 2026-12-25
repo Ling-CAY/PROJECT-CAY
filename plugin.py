@@ -28,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.12.0"
+PLUGIN_VERSION = "3.12.1"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -1548,16 +1548,24 @@ def _append_note(kwargs: dict[str, Any], note: str) -> str:
 
     items = kwargs.get("items")
     if isinstance(items, list):
+        # MaiBot 1.5+ 的 item_type 是类名 SystemMessageItem；旧版是 "system"
+        system_types = ("SystemMessageItem", "system")
         for item in reversed(items):
-            if isinstance(item, dict) and item.get("item_type") == "system":
+            if isinstance(item, dict) and item.get("item_type") in system_types:
                 parts = item.get("parts")
                 if not isinstance(parts, list):
                     parts = []
                     item["parts"] = parts
                 parts.append({"type": "text", "text": note})
                 return "items"
+        new_type = "system"
+        for item in items:
+            t = item.get("item_type") if isinstance(item, dict) else ""
+            if isinstance(t, str) and t.endswith("MessageItem"):
+                new_type = "SystemMessageItem"
+                break
         items.insert(0, {
-            "item_type": "system",
+            "item_type": new_type,
             "meta": {
                 "item_id": "CAYRemember-{}".format(datetime.now().timestamp()),
                 "logical_turn_id": None,
