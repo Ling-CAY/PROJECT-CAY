@@ -27,7 +27,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "3.9.1"
+PLUGIN_VERSION = "3.9.0"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
