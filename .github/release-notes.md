@@ -1,24 +1,16 @@
-## 跨群记忆 v4.0.0
+## 跨群记忆 v4.0.1
 
-基于 **3.9.0** 的轻量路线（默认零 Token、只读本地关键词检索）。
+安全修复版本：修复 v4.0.0 中「按人检索」绕过隐私边界、以及默认配置下任意成员可修改全局屏蔽词的问题。
 
-### 新增
+### 修复
 
-- **记忆管理命令**
-  - `/跨群记忆 关于 <昵称或QQ>` —— 看某人在其他群说过什么（按人聚合）
-  - `/跨群记忆 忘掉 <关键词>` —— 以后不再检索包含这个词的记忆
-  - `/跨群记忆 想起来 <关键词>` —— 取消屏蔽
-- **相似记忆去重**：bigram Jaccard ≥ 0.72 的近似片段只注入一次，同一话题不反复说
-- **智能触发** `memory.smart_trigger`（默认开）：只对提问 / 话题类消息检索，省 CPU、少噪声；关闭 = 每条消息都检索
-- **自定义同义词** `memory.extra_synonyms`：如 `["特技机=3D机", "电机=马达"]`
-- **MaiBot 1.5.0 兼容**：Context Item 使用 `SystemMessageItem`
+- **按人检索统一来源过滤**：`/跨群记忆 关于 <昵称或QQ>` 的 `_person_memories()` 现在与普通检索 `_search()` 共用同一套来源过滤 `_source_allowed()`，以下约束全部生效：
+  - 排除会话 `privacy.blocked_stream_ids`
+  - 屏蔽词 / 跨群记忆 忘掉 <关键词>
+  - 媒体与引用占位（`_MEDIA_RE` / `file_ref:`）
+  - 私聊来源开关、群组范围、跳过命令消息、跳过机器人自身消息、时间衰减
+- **屏蔽词管理权限收紧**：`/跨群记忆 忘掉 <关键词>` / `/跨群记忆 想起来 <关键词>` 会修改全局屏蔽词，现在仅 `command.allowed_users` 白名单内的管理员可用；白名单为空时默认禁止修改，避免任意成员取消管理员设置的屏蔽。
 
-### 配置示例
+### 升级建议
 
-```toml
-[memory]
-smart_trigger = true
-extra_synonyms = ["特技机=3D机"]
-```
-
-完整变更见 [CHANGELOG](https://github.com/Ling-CAY/PROJECT-CAY/blob/main/CHANGELOG.md)
+所有 v4.0.0 用户建议升级到 v4.0.1。完整变更见 [CHANGELOG](https://github.com/Ling-CAY/PROJECT-CAY/blob/main/CHANGELOG.md)

@@ -28,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "4.0.0"
+PLUGIN_VERSION = "4.0.1"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -231,7 +231,8 @@ class CommandSection(PluginConfigBase):
         default_factory=list,
         description=(
             "允许使用 /跨群记忆 的 QQ 号，逗号分隔（主人 / 管理员）。"
-            "留空表示所有人都能用；填写后仅名单内的用户可用。"
+            "留空表示所有人都能检索；填写后仅名单内的用户可用。"
+            "「忘掉 / 想起来」会修改全局屏蔽词，仅名单内的管理员可用，留空则一律禁止。"
             "MaiBot 1.4+ 也可在 WebUI 的命令权限中按用户/聊天单独限制。"
         ),
         json_schema_extra={
@@ -726,6 +727,51 @@ class CAYRememberYou(MaiBotPlugin):
         dropped.sort(key=lambda item: -item[0])
         return blended + dropped + tail
 
+    def _source_allowed(
+        self,
+        row: Dict[str, Any],
+        text: str,
+        muted: List[str],
+        current_chat_id: str = "",
+        *,
+        now: float = 0.0,
+        window_mode: bool = False,
+        min_weight: float = 0.0,
+        half_life: float = 0.0,
+    ) -> bool:
+        """所有检索入口共用的来源过滤（隐私边界的唯一实现）。
+
+        包括：屏蔽词、媒体/引用占位、时间衰减、排除的会话、私聊来源开关、
+        群组范围、当前会话、命令消息与机器人自身消息。
+        """
+
+        cfg = self.config
+        privacy = cfg.privacy
+        if muted and any(mk.lower() in text.lower() for mk in muted):
+            return False
+        if _MEDIA_RE.match(text) or "file_ref:" in text:
+            return False
+        if row["time"]:
+            age = now - float(row["time"])
+            if now and age > float(cfg.memory.lookback_days) * 86400:
+                return False
+            if now and half_life > 0 and (not window_mode) and min_weight > 0:
+                if 0.5 ** (max(0.0, age) / half_life) < min_weight:
+                    return False
+        if privacy.blocked_stream_ids and row["chat_id"] in privacy.blocked_stream_ids:
+            return False
+        if row.get("is_private") and not privacy.private_as_source:
+            return False
+        if (not row.get("is_private")) and not _group_allowed(row.get("group_id", ""), row["group"], cfg):
+            return False
+        if current_chat_id and row["chat_id"] == current_chat_id:
+            return False
+        if cfg.memory.skip_commands and row["is_command"]:
+            return False
+        if cfg.memory.skip_bot_messages and self._bot_account and row["user_id"] == self._bot_account:
+            return False
+        return True
+
     async def _search(
         self,
         query: str,
@@ -768,28 +814,10 @@ class CAYRememberYou(MaiBotPlugin):
             text = _clean(row["text"])
             if len(text) < int(cfg.memory.min_message_chars):
                 continue
-            if muted and any(mk.lower() in text.lower() for mk in muted):
-                continue
-            if _MEDIA_RE.match(text) or "file_ref:" in text:
-                continue
-            if row["time"]:
-                age = now - row["time"]
-                if age > lookback_seconds:
-                    continue
-                if (not window_mode) and min_weight > 0:
-                    if 0.5 ** (age / half_life) < min_weight:
-                        continue
-            if privacy.blocked_stream_ids and row["chat_id"] in privacy.blocked_stream_ids:
-                continue
-            if row.get("is_private") and not privacy.private_as_source:
-                continue
-            if (not row.get("is_private")) and not _group_allowed(row.get("group_id", ""), row["group"], cfg):
-                continue
-            if current_chat_id and row["chat_id"] == current_chat_id:
-                continue
-            if cfg.memory.skip_commands and row["is_command"]:
-                continue
-            if cfg.memory.skip_bot_messages and self._bot_account and row["user_id"] == self._bot_account:
+            if not self._source_allowed(
+                row, text, muted, current_chat_id,
+                now=now, window_mode=window_mode, min_weight=min_weight, half_life=half_life,
+            ):
                 continue
             candidates.append((row, text))
 
@@ -926,23 +954,17 @@ class CAYRememberYou(MaiBotPlugin):
             self.ctx.logger.warning("跨群记忆读取数据库失败: %s", exc)
             return []
         wl = who.lower()
+        muted = self._muted_keywords()
         found: List[Dict[str, Any]] = []
         for row in rows:
-            if row["chat_id"] == current_chat_id:
-                continue
-            if row.get("is_private") and not cfg.privacy.private_as_source:
-                continue
-            if (not row.get("is_private")) and not _group_allowed(row.get("group_id", ""), row["group"], cfg):
-                continue
-            if cfg.memory.skip_commands and row["is_command"]:
-                continue
-            if cfg.memory.skip_bot_messages and self._bot_account and row["user_id"] == self._bot_account:
-                continue
             uname = (row["user"] or "").lower()
             if not (wl in uname or wl == (row["user_id"] or "").lower()):
                 continue
             text = _clean(row["text"])
             if len(text) < int(cfg.memory.min_message_chars):
+                continue
+            # 与 _search 共用同一套来源过滤：排除会话、屏蔽词、媒体占位等都必须生效
+            if not self._source_allowed(row, text, muted, current_chat_id):
                 continue
             found.append({
                 "score": 0.0,
@@ -1178,12 +1200,14 @@ class CAYRememberYou(MaiBotPlugin):
 
         # 权限校验：配置了白名单时，只有名单内的用户（主人/管理员）可用
         allowed = [str(x).strip() for x in (self.config.command.allowed_users or []) if str(x).strip()]
-        if allowed:
-            sender = self._sender_id(kwargs)
-            if sender not in allowed:
-                await self.ctx.send.text("这个命令仅限管理员使用。", stream_id)
-                self.ctx.logger.info("跨群记忆命令被拒绝：user=%s", sender or "未知")
-                return True, "权限不足", 1
+        sender = self._sender_id(kwargs)
+        if allowed and sender not in allowed:
+            await self.ctx.send.text("这个命令仅限管理员使用。", stream_id)
+            self.ctx.logger.info("跨群记忆命令被拒绝：user=%s", sender or "未知")
+            return True, "权限不足", 1
+        # 修改全局屏蔽词属于管理操作：必须在白名单内（白名单为空时一律禁止，
+        # 避免默认配置下任意普通成员都能改掉管理员设置的屏蔽词）
+        can_manage_muted = bool(allowed) and sender in allowed
 
         if not query:
             await self.ctx.send.text(
@@ -1216,6 +1240,13 @@ class CAYRememberYou(MaiBotPlugin):
 
         muted_match = re.match(r"^(?:忘掉|忘记|屏蔽|mute)\s+(?P<kw>.+)$", query)
         if muted_match:
+            if not can_manage_muted:
+                await self.ctx.send.text(
+                    "修改全局屏蔽词仅限管理员：请先在命令配置 command.allowed_users 里填写管理员 QQ 号。",
+                    stream_id,
+                )
+                self.ctx.logger.info("跨群记忆屏蔽词修改被拒绝：user=%s", sender or "未知")
+                return True, "权限不足", 1
             kw = muted_match.group("kw").strip()
             words = self._muted_keywords()
             if kw not in words:
@@ -1227,6 +1258,13 @@ class CAYRememberYou(MaiBotPlugin):
 
         unmute_match = re.match(r"^(?:想起来|恢复|取消屏蔽|unmute)\s+(?P<kw>.+)$", query)
         if unmute_match:
+            if not can_manage_muted:
+                await self.ctx.send.text(
+                    "修改全局屏蔽词仅限管理员：请先在命令配置 command.allowed_users 里填写管理员 QQ 号。",
+                    stream_id,
+                )
+                self.ctx.logger.info("跨群记忆屏蔽词修改被拒绝：user=%s", sender or "未知")
+                return True, "权限不足", 1
             kw = unmute_match.group("kw").strip()
             words = self._muted_keywords()
             if kw in words:

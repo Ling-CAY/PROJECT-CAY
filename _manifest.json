@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "github.ling-cay.cayrememberyou",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "name": "CAYRememberYou（跨群记忆）",
   "description": "让麦麦记得你在其他群聊里说过的话，并在合适时机自然提起。v4.0：记忆管理命令（关于/忘掉/恢复）、相似记忆去重、智能触发、自定义同义词。默认纯本地关键词检索，不消耗任何 Token；向量语义为可选开关。",
   "author": {
