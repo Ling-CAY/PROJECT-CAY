@@ -1,16 +1,15 @@
-## 跨群记忆 v4.0.1
+## 跨群记忆 v4.0.2
 
-安全修复版本：修复 v4.0.0 中「按人检索」绕过隐私边界、以及默认配置下任意成员可修改全局屏蔽词的问题。
+隐私修复版本：修复接收方访问策略（私聊 / 群组范围）在关键词命令、按人检索与模型工具入口未生效的问题。
 
 ### 修复
 
-- **按人检索统一来源过滤**：`/跨群记忆 关于 <昵称或QQ>` 的 `_person_memories()` 现在与普通检索 `_search()` 共用同一套来源过滤 `_source_allowed()`，以下约束全部生效：
-  - 排除会话 `privacy.blocked_stream_ids`
-  - 屏蔽词 / 跨群记忆 忘掉 <关键词>
-  - 媒体与引用占位（`_MEDIA_RE` / `file_ref:`）
-  - 私聊来源开关、群组范围、跳过命令消息、跳过机器人自身消息、时间衰减
-- **屏蔽词管理权限收紧**：`/跨群记忆 忘掉 <关键词>` / `/跨群记忆 想起来 <关键词>` 会修改全局屏蔽词，现在仅 `command.allowed_users` 白名单内的管理员可用；白名单为空时默认禁止修改，避免任意成员取消管理员设置的屏蔽。
+- **接收方策略全覆盖**：`/跨群记忆 <关键词>`、`/跨群记忆 关于 <昵称或QQ>`、模型工具 `search_cross_group_memory` 现在都会带上当前会话的 `is_private` / `current_group`，与自动注入走同一套接收方检查：
+  - `privacy.private_as_target = false` 时，私聊里这些入口不再能读出记忆
+  - `groups.mode` 为 none / whitelist / blacklist 时，不在允许范围内的群不能通过命令或工具绕过
+- **安全默认**：命令 / 工具回调缺少会话字段、无法判定当前会话时直接拒绝检索（不再默认放行）。
+  工具只带 stream_id 时，会查 `chat_sessions` 判断该会话是群聊还是私聊。
+- **按人检索补齐时间过滤**：`_person_memories()` 现在会把 `now` 传给 `_source_allowed()`，
+  `lookback_days` 回溯上限与记忆曲线衰减在按人检索里同样生效。
 
-### 升级建议
-
-所有 v4.0.0 用户建议升级到 v4.0.1。完整变更见 [CHANGELOG](https://github.com/Ling-CAY/PROJECT-CAY/blob/main/CHANGELOG.md)
+完整变更见 [CHANGELOG](https://github.com/Ling-CAY/PROJECT-CAY/blob/main/CHANGELOG.md)

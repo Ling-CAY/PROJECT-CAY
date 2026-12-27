@@ -28,7 +28,7 @@ from pydantic import field_validator
 from maibot_sdk import Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 
-PLUGIN_VERSION = "4.0.1"
+PLUGIN_VERSION = "4.0.2"
 
 
 # ---------------------------------------------------------------- 配置模型 ----
@@ -772,6 +772,69 @@ class CAYRememberYou(MaiBotPlugin):
             return False
         return True
 
+    def _session_group_id(self, session_id: str) -> Optional[str]:
+        """按会话流 ID 查 chat_sessions 判断它是群聊还是私聊。
+
+        Returns:
+            群号字符串（群聊）、""（私聊）或 None（查不到 / 数据库不可用）。
+        """
+
+        session_id = str(session_id or "").strip()
+        if not session_id:
+            return None
+        db_path = _find_db_path()
+        if not db_path:
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            try:
+                row = con.execute(
+                    "SELECT group_id FROM chat_sessions WHERE session_id = ? LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+            finally:
+                con.close()
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.warning("[跨群记忆] 查询会话类型失败: %s", exc)
+            return None
+        if not row:
+            return None
+        gid = str(row[0] or "").strip()
+        if gid.lower() in {"none", "null", "nan"}:
+            gid = ""
+        return gid
+
+    def _resolve_receiver(self, kwargs: Dict[str, Any]) -> Tuple[bool, bool, str]:
+        """从命令 / 工具回调参数解析当前会话（接收方）。
+
+        Returns:
+            (ok, is_private, current_group)。ok=False 表示上下文不足，调用方应安全拒绝。
+        """
+
+        message = kwargs.get("message")
+        if isinstance(message, dict) and message:
+            is_private = self._message_is_private(message)
+            group_key = self._message_group_key(message)
+            if not is_private and not group_key:
+                group_key = str(kwargs.get("group_id") or "").strip()
+            if not is_private and not group_key:
+                return False, False, ""   # 判定不出是哪个群 → 安全拒绝
+            return True, is_private, group_key
+
+        group_id = str(kwargs.get("group_id") or "").strip()
+        if group_id:
+            return True, False, group_id
+
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("chat_id") or kwargs.get("session_id") or "").strip()
+        if not stream_id:
+            return False, True, ""
+        gid = self._session_group_id(stream_id)
+        if gid is None:
+            return False, True, ""   # 不知道这个会话是什么 → 安全拒绝
+        if gid:
+            return True, False, gid
+        return True, True, ""
+
     async def _search(
         self,
         query: str,
@@ -939,15 +1002,31 @@ class CAYRememberYou(MaiBotPlugin):
                 return True
         return False
 
-    async def _person_memories(self, who: str, current_chat_id: str = "", limit: int = 8) -> List[Dict[str, Any]]:
+    async def _person_memories(
+        self,
+        who: str,
+        current_chat_id: str = "",
+        limit: int = 8,
+        *,
+        is_private: bool = False,
+        current_group: str = "",
+    ) -> List[Dict[str, Any]]:
         """按人名 / QQ 汇总某人在其他群的发言。"""
 
         cfg = self.config
+        privacy = cfg.privacy
+        if is_private and not privacy.private_as_target:
+            return []
+        if (not is_private) and current_group and not _group_allowed(current_group, current_group, cfg):
+            return []
         who = _clean(who)
         if not who:
             return []
         now = time.time()
         since = now - float(cfg.memory.lookback_days) * 86400
+        window_mode = _norm_decay(cfg.memory.decay_mode) == "window"
+        half_life = max(0.5, float(cfg.memory.half_life_days)) * 86400
+        min_weight = float(cfg.memory.min_decay_weight)
         try:
             rows = [_normalize_row(r) for r in _read_rows(int(cfg.memory.scan_limit), since)]
         except Exception as exc:  # noqa: BLE001
@@ -964,7 +1043,10 @@ class CAYRememberYou(MaiBotPlugin):
             if len(text) < int(cfg.memory.min_message_chars):
                 continue
             # 与 _search 共用同一套来源过滤：排除会话、屏蔽词、媒体占位等都必须生效
-            if not self._source_allowed(row, text, muted, current_chat_id):
+            if not self._source_allowed(
+                row, text, muted, current_chat_id,
+                now=now, window_mode=window_mode, min_weight=min_weight, half_life=half_life,
+            ):
                 continue
             found.append({
                 "score": 0.0,
@@ -1182,8 +1264,13 @@ class CAYRememberYou(MaiBotPlugin):
         ],
     )
     async def tool_search(self, query: str = "", **kwargs: Any) -> dict[str, str]:
-        stream_id = str(kwargs.get("stream_id") or "")
-        memories = await self._search(query, stream_id)
+        stream_id = str(kwargs.get("stream_id") or kwargs.get("chat_id") or "")
+        ok, is_private, current_group = self._resolve_receiver(kwargs)
+        if not ok:
+            return {"content": "无法确定当前会话上下文，已拒绝跨群记忆检索。"}
+        memories = await self._search(
+            query, stream_id, is_private=is_private, current_group=current_group
+        )
         if not memories:
             return {"content": f"其他群里没有找到和「{query}」相关的内容"}
         return {"content": self._format(memories)}
@@ -1225,10 +1312,18 @@ class CAYRememberYou(MaiBotPlugin):
             await self.ctx.send.text(await self._stats_text(), stream_id)
             return True, "输出统计", 1
 
+        # 接收方策略（私聊/群组范围）必须和自动注入一致：无法判定会话时安全拒绝
+        ctx_ok, ctx_is_private, ctx_group = self._resolve_receiver(kwargs)
+        if not ctx_ok:
+            await self.ctx.send.text("无法确定当前会话上下文，已拒绝跨群记忆检索。", stream_id)
+            return True, "缺少会话上下文", 1
+
         person_match = re.match(r"^(?:关于|查人|人)\s+(?P<who>.+)$", query)
         if person_match:
             who = person_match.group("who").strip()
-            goods = await self._person_memories(who, stream_id)
+            goods = await self._person_memories(
+                who, stream_id, is_private=ctx_is_private, current_group=ctx_group
+            )
             if not goods:
                 await self.ctx.send.text(f"其他群里没找到「{who}」说过的话", stream_id)
                 return True, "无结果", 1
@@ -1276,7 +1371,9 @@ class CAYRememberYou(MaiBotPlugin):
                 await self.ctx.send.text(f"「{kw}」不在屏蔽列表里", stream_id)
             return True, "已恢复", 1
 
-        memories = await self._search(query, stream_id)
+        memories = await self._search(
+            query, stream_id, is_private=ctx_is_private, current_group=ctx_group
+        )
         if not memories:
             await self.ctx.send.text(f"其他群里没检索到「{query}」", stream_id)
             return True, "无结果", 1

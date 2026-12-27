@@ -1,5 +1,15 @@
 # 更新日志 / Changelog
 
+## v4.0.2 · 2026-12-27
+
+- **修复**：关键词命令 `/跨群记忆 <关键词>`、按人检索 `/跨群记忆 关于 <...>` 与模型工具 `search_cross_group_memory`
+  现在都传入当前会话的 `is_private` / `current_group`，执行与自动注入一致的接收方策略
+  （`privacy.private_as_target`、`groups.mode`）
+- **修复**：命令 / 工具回调缺少会话上下文（无法判定私聊还是群聊）时安全拒绝，不再默认放行；
+  工具只有 stream_id 时查 `chat_sessions` 判定会话类型
+- **修复**：`_person_memories()` 调用 `_source_allowed()` 时补传 `now=now`（及 window/half_life/min_weight），
+  `lookback_days` 回溯上限与记忆曲线衰减在按人检索中也生效
+
 ## v4.0.1 · 2026-12-27
 
 - **修复**：按人检索 `_person_memories()` 现在与 `_search()` 共用同一套来源过滤 `_source_allowed()`：
